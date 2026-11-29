@@ -1,6 +1,7 @@
 """Experimental native timer actions using the installed official integration."""
 import asyncio
 import logging
+from datetime import timedelta
 from pathlib import Path
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
@@ -8,13 +9,15 @@ import voluptuous as vol
 from aiohttp import ClientError
 from thinqconnect import ThinQAPIException
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.event import async_track_time_interval
 
 from .confirmation import ConfirmationTracker
+from .push import PushRelay
 from .resources import cleanup_resources
 from .logic import TimerUnsupported, timer_profile, set_payload, cancel_payload, snapshot
 
@@ -47,6 +50,7 @@ def resolve_device(hass, entity_id):
 async def async_setup(hass, config):
     locks = {}
     entities = {}
+    publishing_push = False
 
     def changed(device_id, status):
         from homeassistant.components import persistent_notification
@@ -58,14 +62,73 @@ async def async_setup(hass, config):
                 hass, "LG API 已接受指令，但背景查詢 5 分鐘後仍未確認。"
                 "請在 ThinQ App 確認；程式不會自動重送。",
                 title="LG 原生定時：尚未確認", notification_id=notification_id)
-        hass.bus.async_fire(DOMAIN + "_updated", {
-            "entity_id": entities.get(device_id), "status": status})
+        if not publishing_push:
+            hass.bus.async_fire(DOMAIN + "_updated", {
+                "entity_id": entities.get(device_id), "status": status})
 
     tracker = ConfirmationTracker(
         lambda coro: hass.async_create_background_task(coro, "LG timer confirmation"),
         changed)
+
+    aliases = {}
+
+    def received_push(device_id, report):
+        nonlocal publishing_push
+        publishing_push = True
+        try:
+            tracker.observe(device_id, report["observed"])
+        finally:
+            publishing_push = False
+        hass.bus.async_fire(DOMAIN + "_updated", {
+            "entity_ids": aliases.get(device_id, []),
+            "confirmation": tracker.status(device_id), **report})
+
+    relay = PushRelay(received_push, snapshot)
+
+    @callback
+    def scan_push_sources(_=None):
+        coordinators = {}
+        registry = er.async_get(hass)
+        aliases.clear()
+        for entry in hass.config_entries.async_entries("lg_thinq"):
+            runtime = getattr(entry, "runtime_data", None)
+            registered = er.async_entries_for_config_entry(registry, entry.entry_id)
+            for coordinator in getattr(runtime, "coordinators", {}).values():
+                device = coordinator.api.device
+                if str(device.device_type) != "DEVICE_DEHUMIDIFIER":
+                    continue
+                key = device.device_id
+                coordinators[key] = coordinator
+                prefix = str(coordinator.unique_id) + "_"
+                aliases[key] = [item.entity_id for item in registered
+                                if item.platform == "lg_thinq"
+                                and item.unique_id.startswith(prefix)]
+        relay.sync(coordinators)
+
+    subscriptions = []
+
+    def start_push():
+        if subscriptions:
+            return
+        scan_push_sources()
+        subscriptions.extend([
+            async_track_time_interval(hass, scan_push_sources, timedelta(seconds=30)),
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, scan_push_sources),
+        ])
+
+    def stop_push():
+        for unsubscribe in subscriptions:
+            unsubscribe()
+        subscriptions.clear()
+        relay.stop()
+
+    start_push()
+    hass.data[DOMAIN] = {"start_push": start_push, "stop_push": stop_push,
+                         "yaml": DOMAIN in config}
+
     @callback
     def stop_tracking(event):
+        stop_push()
         tracker.stop()
 
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, stop_tracking)
@@ -75,7 +138,7 @@ async def async_setup(hass, config):
         StaticPathConfig("/lg_thinq_native_timer_card.js",
                          str(Path(__file__).parent / "frontend" / "lg-thinq-timer-card.js"), False)
     ])
-    add_extra_js_url(hass, "/lg_thinq_native_timer_card.js?v=0.2.6")
+    add_extra_js_url(hass, "/lg_thinq_native_timer_card.js?v=0.3.0")
 
     # frontend depends on Lovelace, so its resource collection is ready here.
     # The automatic URL above is registered before removing redundant entries.
@@ -111,15 +174,17 @@ async def async_setup(hass, config):
     async def frontend_status(call):
         exists = await hass.async_add_executor_job(
             (Path(__file__).parent / "frontend" / "lg-thinq-timer-card.js").is_file)
-        return {"loaded_version": "0.2.6", "frontend_file_exists": exists,
-                "resource_url": "/lg_thinq_native_timer_card.js?v=0.2.6",
+        return {"loaded_version": "0.3.0", "frontend_file_exists": exists,
+                "resource_url": "/lg_thinq_native_timer_card.js?v=0.3.0",
                 "static_registration_completed": True,
-                "resource_cleanup": resource_cleanup}
+                "resource_cleanup": resource_cleanup,
+                "push_attached_devices": len(relay.hooks)}
 
     hass.services.async_register(DOMAIN, "frontend_status", frontend_status,
         schema=vol.Schema({}), supports_response=SupportsResponse.ONLY)
 
     async def handle(call):
+        scan_push_sources()
         api, device_id = resolve_device(hass, call.data["entity_id"])
         lock = locks.setdefault(device_id, asyncio.Lock())
         async with lock:
@@ -128,15 +193,23 @@ async def async_setup(hass, config):
                 if not isinstance(profile, dict):
                     raise HomeAssistantError("LG 未傳回有效設備設定檔。")
                 if call.service == "inspect_timer":
-                    state = await api.async_get_device_status(device_id)
-                    if not isinstance(state, dict):
-                        raise HomeAssistantError("LG 未傳回有效設備狀態。")
-                    observed = snapshot(state)
-                    tracker.observe(device_id, observed)
+                    report = relay.get(device_id)
+                    state = None
+                    if not report:
+                        state = await api.async_get_device_status(device_id)
+                        report = relay.get(device_id)
+                        if not report and not isinstance(state, dict):
+                            raise HomeAssistantError("LG 未傳回有效設備狀態。")
+                    observed = report["observed"] if report else snapshot(state)
+                    # Only new reports can confirm an outstanding command.
+                    if not report:
+                        tracker.observe(device_id, observed)
                     return {
-                        "integration_version": "0.2.6",
+                        "integration_version": "0.3.0",
                         "profile_sleepTimer": timer_profile(profile),
                         "observed": observed,
+                        "source": report["source"] if report else "api",
+                        "observed_at": report["observed_at"] if report else None,
                         "confirmation": tracker.status(device_id),
                         "note": "有狀態回報不等於允許寫入；請檢查 profile 的 mode 與 value.w。",
                     }
@@ -155,12 +228,20 @@ async def async_setup(hass, config):
                 entities[device_id] = call.data["entity_id"]
                 tracker.begin(device_id, call.service, call.data.get("minutes"), started)
                 async def read_status():
+                    report = relay.get(device_id, since=started)
+                    if report:
+                        return report["observed"]
                     try:
                         state = await asyncio.wait_for(
                             api.async_get_device_status(device_id), timeout=5)
+                        # A push received while the API was in flight wins.
+                        report = relay.get(device_id, since=started)
+                        if report:
+                            return report["observed"]
                         return snapshot(state) if isinstance(state, dict) else None
                     except (ThinQAPIException, ClientError, TimeoutError, asyncio.TimeoutError):
-                        return None
+                        report = relay.get(device_id, since=started)
+                        return report["observed"] if report else None
 
                 observed = await read_status()
                 verified = tracker.observe(device_id, observed)
@@ -200,8 +281,13 @@ async def async_setup(hass, config):
 
 async def async_setup_entry(hass, entry):
     """Actions and frontend are initialized by async_setup for UI and YAML."""
+    hass.data[DOMAIN]["start_push"]()
     return True
 
 async def async_unload_entry(hass, entry):
     """Actions are shared with existing YAML setups until the next restart."""
+    runtime = hass.data.get(DOMAIN)
+    if runtime and not runtime["yaml"]:
+        runtime["stop_push"]()
     return True
+

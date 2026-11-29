@@ -224,3 +224,67 @@ test("pending poll only reads status and never resends a command",async()=>{
   assert.deepEqual(services,["inspect_timer"]);assert.equal(c._pending,null);
   c.disconnectedCallback();
 });
+
+
+async function liveCard() {
+  const c=await ready(setup());let callback;
+  c._hass.connection={subscribeEvents:async fn=>{callback=fn;return ()=>{};}};
+  c.isConnected=true;c.connectedCallback();await new Promise(setImmediate);
+  return {c,push:data=>callback({data})};
+}
+function timerPush(observed,extra={}) {
+  return {source:"lg_push",entity_ids:[entity,"switch.same_device_power"],
+    observed,observed_at:Date.now(),confirmation:{status:"idle"},...extra};
+}
+test("LG push updates dial directly without a status query",async()=>{
+  const {c,push}=await liveCard();let reads=0;
+  c._hass.callWS=async()=>{reads++;throw new Error("must not poll");};
+  push(timerPush({timer_state:"SET",remaining_minutes:59}));
+  assert.match(c._nodes.time.textContent,/59 分/);
+  assert.match(c._nodes.stamp.textContent,/LG 即時推播/);
+  assert.equal(reads,0);
+  push(timerPush({timer_state:"UNSET",remaining_minutes:null}));
+  assert.equal(c._nodes.time.textContent,"未設定");
+  c.disconnectedCallback();
+});
+test("another LG device's push cannot alter the selected timer",async()=>{
+  const {c,push}=await liveCard();
+  push(timerPush({timer_state:"SET",remaining_minutes:59},{entity_ids:["humidifier.other"]}));
+  assert.equal(c._nodes.time.textContent,"未設定");
+  c.disconnectedCallback();
+});
+test("late stale inspect cannot overwrite push received while reading",async()=>{
+  const {c,push}=await liveCard();let resolve;
+  c._hass.callWS=()=>new Promise(r=>resolve=r);
+  const read=c._read();
+  push(timerPush({timer_state:"SET",remaining_minutes:59}));
+  resolve({response:{profile_sleepTimer:profile,observed:{timer_state:"UNSET"}}});
+  await read;
+  assert.match(c._nodes.time.textContent,/59 分/);
+  c.disconnectedCallback();
+});
+test("push received during set command wins over late control response",async()=>{
+  const {c,push}=await liveCard();let resolve;
+  c._hass.callWS=()=>new Promise(r=>resolve=r);
+  const action=c._action("set_timer");
+  push(timerPush({timer_state:"SET",remaining_minutes:120},{confirmation:{status:"confirmed"}}));
+  assert.match(c._nodes.time.textContent,/2 小時/);
+  resolve({response:{observed:{timer_state:"UNSET"},confirmation:{status:"pending",operation:"set_timer"}}});
+  await action;
+  assert.match(c._nodes.time.textContent,/2 小時/);
+  assert.equal(c._pending,null);
+  c.disconnectedCallback();
+});
+test("detached card ignores late push callback",async()=>{
+  const {c,push}=await liveCard();
+  c.disconnectedCallback();
+  push(timerPush({timer_state:"SET",remaining_minutes:59}));
+  assert.equal(c._nodes.time.textContent,"未設定");
+});
+test("card renders cached push age instead of restarting countdown on read",async()=>{
+  const c=await ready(setup());
+  c._hass.callWS=async()=>({response:{profile_sleepTimer:profile,source:"lg_push",
+    observed_at:Date.now()-120000,observed:{timer_state:"SET",remaining_minutes:59}}});
+  await c._read();
+  assert.match(c._nodes.time.textContent,/57 分/);
+});

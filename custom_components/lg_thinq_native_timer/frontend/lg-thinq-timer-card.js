@@ -1,4 +1,4 @@
-/* LG ThinQ Native Timer Card v0.2.6. No external scripts or credentials. */
+/* LG ThinQ Native Timer Card v0.3.0. No external scripts or credentials. */
 (() => {
   "use strict";
   const TAG = "lg-thinq-timer-card";
@@ -37,6 +37,7 @@
     constructor() {
       super(); this.attachShadow({mode:"open"});
       this._generation=0; this._hours=2; this._busy=false; this._validated=false;
+      this._pushRevision=0; this._subscriptionEpoch=0;
     }
     static getConfigElement() { return document.createElement(TAG+"-editor"); }
     static getStubConfig() { return {name:"LG 除濕機"}; }
@@ -51,6 +52,7 @@
       this._config={...config};
       if(changed) {
         this._generation++; this._observed=null; this._profile=null;
+        this._pushRevision=0; this._source=null;
         this._readAt=null; this._pending=null; this._confirmation=null; this._validated=false; this._busy=false; this._message="";
       }
       if(!this._nodes) this._build();
@@ -58,6 +60,10 @@
       if(changed && this.isConnected && this._hass && config.entity) this._read();
     }
     set hass(hass) {
+      if(this._hass?.connection!==hass.connection) {
+        this._subscriptionEpoch++;
+        this._unsubscribe?.();this._unsubscribe=null;this._subscribing=false;
+      }
       this._hass=hass;
       if(!this._config) return;
       this._subscribe();
@@ -80,6 +86,7 @@
     disconnectedCallback() {
       clearInterval(this._poll); clearInterval(this._tick); clearInterval(this._fastPoll);
       this._unsubscribe?.();this._unsubscribe=null;
+      this._subscriptionEpoch++;this._subscribing=false;
       this._requested=false;
       this._generation++; this._busy=false;
     }
@@ -87,8 +94,22 @@
       if(!this.isConnected || this._unsubscribe || this._subscribing
           || !this._hass?.connection?.subscribeEvents) return;
       this._subscribing=true;
-      const gen=this._generation;
+      const epoch=this._subscriptionEpoch;
       this._hass.connection.subscribeEvents(event=> {
+        if(epoch!==this._subscriptionEpoch || !this.isConnected) return;
+        const data=event.data||{};
+        if(data.source==="lg_push" && data.observed) {
+          if(!data.entity_ids?.includes(this._config?.entity)) return;
+          this._pushRevision++;
+          this._observed=data.observed;
+          this._readAt=Number.isFinite(data.observed_at)?data.observed_at:Date.now();
+          this._source="lg_push";
+          this._applyConfirmation(data.confirmation);
+          this._error=false;
+          this._message=this._pending?"已收到 LG 推播，正在確認本次指令。":"已收到 LG 即時狀態。";
+          this._update();
+          return;
+        }
         // Different official entities can refer to the same LG device.
         // Re-read this card's entity instead of assuming the caller's ID matches.
         if(this._config?.entity) {
@@ -96,10 +117,10 @@
           else this._read();
         }
       },DOMAIN+"_updated").then(unsubscribe=> {
-        this._subscribing=false;
-        if(!this.isConnected || gen!==this._generation) unsubscribe();
+        if(epoch===this._subscriptionEpoch) this._subscribing=false;
+        if(!this.isConnected || epoch!==this._subscriptionEpoch) unsubscribe();
         else this._unsubscribe=unsubscribe;
-      }).catch(()=> {this._subscribing=false;});
+      }).catch(()=> {if(epoch===this._subscriptionEpoch) this._subscribing=false;});
     }
     _applyConfirmation(confirmation) {
       this._confirmation=confirmation||null;
@@ -196,7 +217,8 @@
       n.message.textContent=this._message||"";
       n.message.setAttribute("data-error",String(Boolean(this._error)));
       n.stamp.textContent=this._readAt ?
-        "更新於 "+new Date(this._readAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})+" · 前景每 5 分鐘同步"
+        "更新於 "+new Date(this._readAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})+
+          (this._source==="lg_push"?" · LG 即時推播":" · 查詢狀態／推播待命")
         : "從 LG 讀取原生定時";
       this._syncControls(); this._renderTimer();
     }
@@ -231,28 +253,32 @@
     }
     async _read() {
       if(this._busy || !this._hass || !this._config?.entity) return;
-      const gen=this._generation; this._busy=true;this._update();
+      const gen=this._generation, revision=this._pushRevision; this._busy=true;this._update();
       try {
         const r=await this._call("inspect_timer",{entity_id:this._config.entity});
         if(gen!==this._generation) return;
         this._profile=r.profile_sleepTimer||{};
-        this._observed=r.observed;this._readAt=Date.now();this._validated=true;
+        this._validated=true;
+        if(revision!==this._pushRevision) return;
+        this._observed=r.observed;this._readAt=Number.isFinite(r.observed_at)?r.observed_at:Date.now();
+        this._source=r.source||"api";
         this._applyConfirmation(r.confirmation);
         this._error=false;
         this._message=this._pending?"指令已送出，正在背景同步 LG 狀態。":
           this._confirmation?.status==="unconfirmed"?"尚未確認定時結果，請在 ThinQ App 確認。":"";
       } catch(e) {
-        if(gen===this._generation) {this._error=true;this._message=e.message||String(e);}
+        if(gen===this._generation && revision===this._pushRevision) {this._error=true;this._message=e.message||String(e);}
       } finally {if(gen===this._generation){this._busy=false;this._update();this._flushRefresh();}}
     }
     async _action(service) {
       if(this._busy || !this._validated) return;
-      const gen=this._generation;this._confirmation=null;this._pending=service;this._busy=true;this._error=false;this._message="正在送出定時並同步 LG 狀態…";this._update();
+      const gen=this._generation, revision=this._pushRevision;this._confirmation=null;this._pending=service;this._busy=true;this._error=false;this._message="正在送出定時並同步 LG 狀態…";this._update();
       const data={entity_id:this._config.entity};
       if(service==="set_timer") data.minutes=this._hours*60;
       try {
         const r=await this._call(service,data);
         if(gen!==this._generation) return;
+        if(revision!==this._pushRevision) return;
         if(r.observed) {this._observed=r.observed;this._readAt=Date.now();}
         if(r.confirmation) this._applyConfirmation(r.confirmation);
         else if(r.verified_by_readback) this._pending=null;
@@ -356,4 +382,5 @@
     type:TAG,name:"LG ThinQ 原生定時",description:"ThinQ 風格的除濕機原生定時選單、狀態與取消按鈕",preview:true
   });
 })();
+
 
